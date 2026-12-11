@@ -15,6 +15,17 @@ jobs:
       - name: Checkout repo
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2 (fijado por SHA)
 
+      # Archivo permanente de cambios de precio: repositorio PRIVADO aparte. El token
+      # (secreto ARCHIVO_TOKEN) solo tiene permiso de contenido sobre ese repositorio.
+      # Si falla (token caducado…) la captura normal sigue funcionando igual.
+      - name: Descargar archivo histórico (repo privado)
+        continue-on-error: true
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2 (fijado por SHA)
+        with:
+          repository: ${{ github.repository_owner }}/ballenoil-archivo-precios
+          token: ${{ secrets.ARCHIVO_TOKEN }}
+          path: archivo
+
       # Lector del Excel del Geoportal
       - name: Instalar lector de Excel
         run: python3 -m pip install --quiet --break-system-packages xlrd==2.0.1 || python3 -m pip install --quiet xlrd==2.0.1
@@ -28,4 +39,15 @@ jobs:
           git config user.email "github-actions[bot]@users.noreply.github.com"
           git add data/historico_precios.json data/estaciones_snapshot.json data/estaciones_eventos.json
           git diff --staged --quiet || git commit -m "snapshot: $(date -u +'%Y-%m-%d %H:%M UTC')"
+          git push
+
+      - name: Guardar archivo histórico (repo privado)
+        continue-on-error: true
+        run: |
+          if [ ! -d archivo/eventos ]; then echo "Sin archivo en esta vuelta"; exit 0; fi
+          cd archivo
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add eventos
+          git diff --staged --quiet || git commit -m "cambios: $(date -u +'%Y-%m-%d %H:%M UTC')"
           git push
