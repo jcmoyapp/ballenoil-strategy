@@ -158,6 +158,7 @@ def fetch_geoportal():
         'Latitud': 'Latitud', 'Longitud (WGS84)': 'Longitud', 'Rótulo': 'Rótulo', 'Horario': 'Horario',
         'Precio Gasolina 95 E5': 'Precio gasolina 95 E5', 'Precio Gasolina 98 E5': 'Precio gasolina 98 E5',
         'Precio Gasoleo A': 'Precio gasóleo A', 'Precio Gasoleo Premium': 'Precio gasóleo Premium',
+        'Toma de datos': 'Toma de datos',
     }
     faltan = [v for v in equiv.values() if v not in col]
     if faltan:
@@ -209,12 +210,79 @@ def save_station_events(events):
         json.dump({'v': 1, 'events': events}, f, ensure_ascii=False, separators=(',', ':'))
 
 
+def _toma_ts(s, ts):
+    """'Toma de datos' del Excel ('10/12/2026 16:44', hora de Madrid) → epoch ms = momento en
+    que la estación comunicó el precio, es decir, cuándo cambió DE VERDAD (no cuándo lo vio
+    el cron). None si falta o es incoherente (futura o de hace más de 60 días)."""
+    txt = (s.get('Toma de datos') or '').strip()
+    if not txt:
+        return None
+    try:
+        dt = datetime.strptime(txt, '%d/%m/%Y %H:%M')
+        try:
+            from zoneinfo import ZoneInfo
+            dt = dt.replace(tzinfo=ZoneInfo('Europe/Madrid'))
+        except Exception:
+            dt = dt.replace(tzinfo=timezone.utc)  # sin base de zonas: desfase de 1-2 h, aceptable
+        t = int(dt.timestamp() * 1000)
+    except ValueError:
+        return None
+    return t if ts - STATION_EVENTS_MAX_AGE_DAYS * 86400000 < t <= ts else None
+
+
+# Reparación de una sola vez: la ejecución del 2026-12-11 11:47 UTC (primera con el Excel,
+# tras 10 días sin captura) apuntó sus 12.400 cambios con la hora del cron. Se les pone la
+# 'Toma de datos' real. Idempotente: tras repararlos ya ningún evento tiene este pollTs.
+_REPARAR_POLLTS = 1796989663541
+
+
+# Archivo PERMANENTE de cambios de precio (estaciones_eventos.json solo guarda 60 días para
+# que la app cargue rápido). Un CSV por mes, solo se AÑADEN filas (nunca se reescribe), en
+# texto plano para que git guarde solo la diferencia en cada commit y el repo no se dispare.
+# Vive en un repositorio PRIVADO aparte, que el workflow descarga en la carpeta ARCHIVO_REPO
+# antes de ejecutar este script. Si esa carpeta no está (token caducado, repo no creado…) no
+# se archiva nada en esta vuelta, pero la captura normal sigue funcionando.
+ARCHIVO_REPO = os.environ.get('ARCHIVO_REPO', 'archivo')
+ARCHIVO_DIR  = os.path.join(ARCHIVO_REPO, 'eventos')
+ARCHIVO_CABECERA = 'fecha_hora_madrid,ts_ms,ideess,marca,combustible,precio_anterior,precio_nuevo\n'
+
+
+def _fecha_madrid(ms):
+    dt = datetime.fromtimestamp(ms / 1000, timezone.utc)
+    try:
+        from zoneinfo import ZoneInfo
+        dt = dt.astimezone(ZoneInfo('Europe/Madrid'))
+    except Exception:
+        pass
+    return dt
+
+
+def archivar_eventos(eventos):
+    por_mes = {}
+    for e in eventos:
+        dt = _fecha_madrid(e['pollTs'])
+        marca = str(e.get('brand', '')).replace('"', "'")
+        por_mes.setdefault(dt.strftime('%Y-%m'), []).append(
+            f"{dt.strftime('%Y-%m-%d %H:%M')},{e['pollTs']},{e['stationId']},\"{marca}\","
+            f"{e['fuel']},{e['oldPrice']},{e['newPrice']}\n")
+    os.makedirs(ARCHIVO_DIR, exist_ok=True)
+    for mes, filas in sorted(por_mes.items()):
+        ruta = os.path.join(ARCHIVO_DIR, f'eventos_{mes}.csv')
+        nuevo = not os.path.exists(ruta)
+        with open(ruta, 'a', encoding='utf-8', newline='') as f:
+            if nuevo:
+                f.write(ARCHIVO_CABECERA)
+            f.writelines(filas)
+
+
 def detect_station_events(lista, ts):
     """Compara el precio de cada estación (de las marcas seguidas) contra el último
     snapshot conocido y genera un evento por cada cambio real de precio. La primera vez
-    que se ve una estación solo se guarda su precio (sin generar un evento falso)."""
+    que se ve una estación solo se guarda su precio (sin generar un evento falso).
+    La fecha del evento es la 'Toma de datos' de la estación cuando viene (Excel)."""
     prev_snapshot = load_station_snapshot()
     new_snapshot  = dict(prev_snapshot)
+    toma_por_id = {s['IDEESS']: _toma_ts(s, ts) for s in lista if s.get('IDEESS')}
     events = []
     for s in lista:
         rotulo = s.get('Rótulo', '') or ''
@@ -230,14 +298,36 @@ def detect_station_events(lista, ts):
             for fuel in ('ga', 'g95'):
                 op, np = prev.get(fuel), curr.get(fuel)
                 if op is not None and np is not None and abs(np - op) > 0.0005:
-                    events.append({'pollTs': ts, 'stationId': ideess, 'brand': rotulo, 'fuel': fuel, 'oldPrice': op, 'newPrice': np})
+                    events.append({'pollTs': toma_por_id.get(ideess) or ts, 'stationId': ideess, 'brand': rotulo, 'fuel': fuel, 'oldPrice': op, 'newPrice': np})
         new_snapshot[ideess] = curr
     save_station_snapshot(new_snapshot)
 
     existing = load_station_events()
+    reparados = 0
+    for e in existing:
+        if e['pollTs'] == _REPARAR_POLLTS:
+            t = toma_por_id.get(e['stationId'])
+            if t and t <= _REPARAR_POLLTS:  # si la estación ha vuelto a cambiar después, se deja
+                e['pollTs'] = t
+                reparados += 1
+    if reparados:
+        print(f'  {reparados} cambios del 2026-12-11 11:47 reubicados en su hora real (Toma de datos)')
+    # Archivo permanente: la primera vez vuelca lo que ya hay (tras la reparación); después,
+    # solo los eventos nuevos de cada ejecución. Así nada se pierde al caducar los 60 días.
+    if not os.path.isdir(ARCHIVO_REPO):
+        print(f'AVISO: no está el repositorio privado del archivo ({ARCHIVO_REPO}/) — esta vuelta no se archiva', file=sys.stderr)
+    else:
+        if not os.path.isdir(ARCHIVO_DIR):
+            archivar_eventos(existing)
+            print(f'  Archivo permanente creado con {len(existing)} cambios ya existentes')
+        archivar_eventos(events)
+        if events:
+            print(f'  {len(events)} cambios añadidos al archivo permanente')
+
     cutoff = ts - STATION_EVENTS_MAX_AGE_DAYS * 24 * 3600 * 1000
     existing = [e for e in existing if e['pollTs'] >= cutoff]
     existing.extend(events)
+    existing.sort(key=lambda e: e['pollTs'])  # con 'Toma de datos' los eventos nuevos pueden ser anteriores al último guardado
     save_station_events(existing)
     return events
 
