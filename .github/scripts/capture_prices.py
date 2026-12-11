@@ -243,18 +243,16 @@ def detect_station_events(lista, ts):
 
 
 def main():
-    print('Descargando precios del Ministerio (API)…')
-    fuente = 'API'
+    # 2026-12-11: el cron usa SOLO el Excel del Geoportal — la API no responde desde GitHub
+    # (probado: timeout siempre) y solo hacía perder 45 s por ejecución. La API se sigue
+    # usando únicamente para regenerar la tabla de referencia a mano (--solo-referencia).
+    print('Descargando precios del Ministerio (Excel Geoportal)…')
+    fuente = 'Excel Geoportal'
     try:
-        data = fetch_ministry()
+        data = fetch_geoportal()
     except Exception as e:
-        print(f'  API no disponible ({e}) — probando Excel del Geoportal…', file=sys.stderr)
-        fuente = 'Excel Geoportal'
-        try:
-            data = fetch_geoportal()
-        except Exception as e2:
-            print(f'ERROR: tampoco responde el Excel del Geoportal: {e2}', file=sys.stderr)
-            sys.exit(1)
+        print(f'ERROR al descargar el Excel del Geoportal: {e}', file=sys.stderr)
+        sys.exit(1)
 
     lista = data.get('ListaEESSPrecio', [])
     if not lista:
