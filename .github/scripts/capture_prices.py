@@ -61,11 +61,9 @@ def avg(values):
 
 
 def fetch_ministry():
-    # DIAGNÓSTICO (2026-12-11, "¿es que el Ministerio bloquea del todo las IPs de GitHub, o
-    # solo va lento?"): antes esto esperaba 30s y no reintentaba — un solo intento no basta
-    # para distinguir "bloqueado de plano" de "lento pero a veces entra". Ahora espera más
-    # (90s) y reintenta 3 veces con pausa creciente antes de rendirse. Si con esto SIGUE
-    # fallando siempre, es bloqueo real (no solo lentitud) y hay que buscar otra vía.
+    # 2026-12-11: desde GitHub Actions la API no responde (bloqueo de red confirmado con
+    # curl, 3 reintentos de 90s sin éxito). Ahora un único intento corto: si falla, main()
+    # pasa al Excel del Geoportal (fetch_geoportal) en vez de gastar minutos esperando.
     req = urllib.request.Request(
         API_URL,
         headers={
@@ -73,18 +71,102 @@ def fetch_ministry():
             'User-Agent': 'Mozilla/5.0 ballenoil-strategy/1.0'
         }
     )
-    last_err = None
-    for attempt in range(1, 4):
-        try:
-            with urllib.request.urlopen(req, timeout=90) as resp:
-                raw = resp.read().decode('utf-8')
-            return json.loads(raw)
-        except Exception as e:
-            last_err = e
-            print(f'  intento {attempt}/3 fallido: {e}', file=sys.stderr)
-            if attempt < 3:
-                time.sleep(10 * attempt)
-    raise last_err
+    with urllib.request.urlopen(req, timeout=45) as resp:
+        raw = resp.read().decode('utf-8')
+    return json.loads(raw)
+
+
+# ── Fuente alternativa: Excel del Geoportal ──────────────────────────────────────────────
+# Mismos precios que la API (lo publica el mismo Ministerio, se regenera 1 vez por hora),
+# pero SIN el IDEESS. El IDEESS se recupera cruzando cada fila con la tabla de referencia
+# (STATION_REF_PATH), que se reescribe sola cada vez que la API sí responde. Orden de
+# desempate probado el 2026-12-11 contra la API: coordenadas → CP+dirección → margen →
+# rótulo = 11.543/11.543 emparejadas, 0 IDEESS repetidos.
+GEOPORTAL_XLS_URL = 'https://geoportalgasolineras.es/geoportal/resources/files/preciosEESS_es.xls'
+STATION_REF_PATH  = 'data/estaciones_referencia.json'
+
+
+def _norm(s):
+    return ' '.join(str(s or '').upper().split())
+
+
+def _coord_key(lat, lng):
+    try:
+        return (round(float(str(lat).replace(',', '.')), 5), round(float(str(lng).replace(',', '.')), 5))
+    except ValueError:
+        return None
+
+
+def save_station_ref(lista):
+    """Guarda IDEESS + datos de localización de todas las estaciones (desde la API)."""
+    rows = [[s.get('IDEESS'), s.get('Latitud'), s.get('Longitud (WGS84)'), s.get('C.P.'),
+             s.get('Dirección'), s.get('Margen'), s.get('Rótulo')] for s in lista if s.get('IDEESS')]
+    os.makedirs('data', exist_ok=True)
+    with open(STATION_REF_PATH, 'w', encoding='utf-8') as f:
+        json.dump({'v': 1, 'campos': ['IDEESS', 'Latitud', 'Longitud', 'CP', 'Direccion', 'Margen', 'Rotulo'],
+                   'estaciones': rows}, f, ensure_ascii=False, separators=(',', ':'))
+
+
+def _match_ideess(rows_xls):
+    """Asigna IDEESS a cada fila del Excel usando la tabla de referencia."""
+    if not os.path.exists(STATION_REF_PATH):
+        print(f'AVISO: no existe {STATION_REF_PATH} — sin IDEESS no hay eventos por estación', file=sys.stderr)
+        return
+    with open(STATION_REF_PATH, 'r', encoding='utf-8') as f:
+        ref = json.load(f)['estaciones']
+    por_coord, por_dir = {}, {}
+    for r in ref:
+        k = _coord_key(r[1], r[2])
+        if k:
+            por_coord.setdefault(k, []).append(r)
+        por_dir.setdefault((_norm(r[3]), _norm(r[4])), []).append(r)
+
+    usados, sin_match = set(), 0
+    for s in rows_xls:
+        cands = por_coord.get(_coord_key(s['Latitud'], s['Longitud (WGS84)'])) or \
+                por_dir.get((_norm(s['C.P.']), _norm(s['Dirección']))) or []
+        # Desempates sucesivos: solo se aplica un filtro si deja al menos 1 candidata
+        for idx, val in ((3, s['C.P.']), (4, s['Dirección']), (5, s['Margen']), (6, s['Rótulo'])):
+            if len(cands) <= 1:
+                break
+            filtradas = [c for c in cands if _norm(c[idx]) == _norm(val)]
+            if filtradas:
+                cands = filtradas
+        cands = [c for c in cands if c[0] not in usados]
+        if len(cands) == 1:
+            s['IDEESS'] = cands[0][0]
+            usados.add(cands[0][0])
+        else:
+            sin_match += 1
+    print(f'  IDEESS recuperado: {len(rows_xls) - sin_match}/{len(rows_xls)} (sin emparejar: {sin_match})')
+
+
+def fetch_geoportal():
+    """Descarga el Excel del Geoportal y lo devuelve con la MISMA forma que la API
+    ({'ListaEESSPrecio': [...]} con las mismas claves), para que el resto no cambie."""
+    import xlrd  # solo hace falta en este camino (se instala en el workflow)
+    req = urllib.request.Request(GEOPORTAL_XLS_URL, headers={'User-Agent': 'Mozilla/5.0 ballenoil-strategy/1.0'})
+    with urllib.request.urlopen(req, timeout=120) as resp:
+        contenido = resp.read()
+    sh = xlrd.open_workbook(file_contents=contenido).sheet_by_index(0)
+    # La cabecera no está en la fila 0 (antes hay "Fecha:", "Descripción:", "Siglas:")
+    fila_cab = next(r for r in range(min(15, sh.nrows)) if str(sh.cell_value(r, 0)).strip() == 'Provincia')
+    col = {str(sh.cell_value(fila_cab, c)).strip(): c for c in range(sh.ncols)}
+    equiv = {  # clave de la API ← columna del Excel
+        'Provincia': 'Provincia', 'Municipio': 'Municipio', 'Localidad': 'Localidad',
+        'C.P.': 'Código postal', 'Dirección': 'Dirección', 'Margen': 'Margen',
+        'Latitud': 'Latitud', 'Longitud (WGS84)': 'Longitud', 'Rótulo': 'Rótulo', 'Horario': 'Horario',
+        'Precio Gasolina 95 E5': 'Precio gasolina 95 E5', 'Precio Gasolina 98 E5': 'Precio gasolina 98 E5',
+        'Precio Gasoleo A': 'Precio gasóleo A', 'Precio Gasoleo Premium': 'Precio gasóleo Premium',
+    }
+    faltan = [v for v in equiv.values() if v not in col]
+    if faltan:
+        raise RuntimeError(f'El Excel ha cambiado de formato, faltan columnas: {faltan}')
+    lista = [{k: str(sh.cell_value(r, col[v])).strip() for k, v in equiv.items()}
+             for r in range(fila_cab + 1, sh.nrows)]
+    lista = [s for s in lista if s['Latitud']]
+    _match_ideess(lista)
+    return {'ListaEESSPrecio': lista}
 
 
 def load_historico():
@@ -161,19 +243,27 @@ def detect_station_events(lista, ts):
 
 
 def main():
-    print('Descargando precios del Ministerio…')
+    print('Descargando precios del Ministerio (API)…')
+    fuente = 'API'
     try:
         data = fetch_ministry()
     except Exception as e:
-        print(f'ERROR al descargar: {e}', file=sys.stderr)
-        sys.exit(1)
+        print(f'  API no disponible ({e}) — probando Excel del Geoportal…', file=sys.stderr)
+        fuente = 'Excel Geoportal'
+        try:
+            data = fetch_geoportal()
+        except Exception as e2:
+            print(f'ERROR: tampoco responde el Excel del Geoportal: {e2}', file=sys.stderr)
+            sys.exit(1)
 
     lista = data.get('ListaEESSPrecio', [])
     if not lista:
         print('ERROR: respuesta vacía', file=sys.stderr)
         sys.exit(1)
 
-    print(f'{len(lista)} gasolineras recibidas')
+    print(f'{len(lista)} gasolineras recibidas (fuente: {fuente})')
+    if fuente == 'API':
+        save_station_ref(lista)  # mantiene al día la tabla para emparejar el Excel
 
     # Calcular medias por marca
     brands_out = {}
@@ -220,4 +310,10 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    if '--solo-referencia' in sys.argv:
+        # Genera data/estaciones_referencia.json desde la API sin tocar nada más
+        # (para crearla la primera vez desde un equipo que sí llega a la API).
+        save_station_ref(fetch_ministry()['ListaEESSPrecio'])
+        print(f'✓ {STATION_REF_PATH} generado')
+    else:
+        main()
