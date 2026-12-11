@@ -5,16 +5,20 @@ Corre en GitHub Actions cada 5 minutos.
 import json
 import os
 import sys
+import time
 import urllib.request
 from datetime import datetime, timezone
 
 HISTORICO_PATH = 'data/historico_precios.json'
 # Snapshot por estación (último precio visto, para poder detectar cambios) y eventos de
-# cambio de precio por estación — esto corre en GitHub Actions cada 30 min, así que a
+# cambio de precio por estación — esto corre en GitHub Actions cada 5 min (ver capture_prices.yml), así que a
 # diferencia del histórico local del navegador NO depende de que nadie tenga la app abierta.
 STATION_SNAPSHOT_PATH = 'data/estaciones_snapshot.json'
 STATION_EVENTS_PATH   = 'data/estaciones_eventos.json'
 STATION_EVENTS_MAX_AGE_DAYS = 60
+# BUG FIX (2026-12-04: el Ministerio movió el servicio — sedeaplicaciones.minetur.gob.es
+# devolvía 503 desde hace días; probado en vivo que energia.serviciosmin.gob.es sí responde,
+# mismo path y formato — ver también el mismo fix en MINISTRY dentro de index.html).
 API_URL = 'https://energia.serviciosmin.gob.es/ServiciosRESTCarburantes/PreciosCarburantes/EstacionesTerrestres/'
 
 # Mismas marcas que BPP_GROUPS en la app
@@ -57,6 +61,11 @@ def avg(values):
 
 
 def fetch_ministry():
+    # DIAGNÓSTICO (2026-12-11, "¿es que el Ministerio bloquea del todo las IPs de GitHub, o
+    # solo va lento?"): antes esto esperaba 30s y no reintentaba — un solo intento no basta
+    # para distinguir "bloqueado de plano" de "lento pero a veces entra". Ahora espera más
+    # (90s) y reintenta 3 veces con pausa creciente antes de rendirse. Si con esto SIGUE
+    # fallando siempre, es bloqueo real (no solo lentitud) y hay que buscar otra vía.
     req = urllib.request.Request(
         API_URL,
         headers={
@@ -64,9 +73,18 @@ def fetch_ministry():
             'User-Agent': 'Mozilla/5.0 ballenoil-strategy/1.0'
         }
     )
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        raw = resp.read().decode('utf-8')
-    return json.loads(raw)
+    last_err = None
+    for attempt in range(1, 4):
+        try:
+            with urllib.request.urlopen(req, timeout=90) as resp:
+                raw = resp.read().decode('utf-8')
+            return json.loads(raw)
+        except Exception as e:
+            last_err = e
+            print(f'  intento {attempt}/3 fallido: {e}', file=sys.stderr)
+            if attempt < 3:
+                time.sleep(10 * attempt)
+    raise last_err
 
 
 def load_historico():
