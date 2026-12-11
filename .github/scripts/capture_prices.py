@@ -15,7 +15,7 @@ HISTORICO_PATH = 'data/historico_precios.json'
 STATION_SNAPSHOT_PATH = 'data/estaciones_snapshot.json'
 STATION_EVENTS_PATH   = 'data/estaciones_eventos.json'
 STATION_EVENTS_MAX_AGE_DAYS = 60
-API_URL = 'https://sedeaplicaciones.minetur.gob.es/ServiciosRESTCarburantes/PreciosCarburantes/EstacionesTerrestres/'
+API_URL = 'https://energia.serviciosmin.gob.es/ServiciosRESTCarburantes/PreciosCarburantes/EstacionesTerrestres/'
 
 # Mismas marcas que BPP_GROUPS en la app
 BRANDS = {
