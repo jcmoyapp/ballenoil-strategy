@@ -1,0 +1,170 @@
+name: Captura de Precios
+
+# 2026-12-14: GitHub solo lanzaba el cron 1-3 veces al día (los crons son "cuando pueda"),
+# así que se perdían cambios intermedios. Ahora cada ejecución se queda ~5h35m vigilando el
+# Excel del Geoportal (lo procesa en cuanto se publica uno nuevo, 1 vez por hora) y al acabar se
+# relanza a sí misma. Cada tanda deja PROGRAMADO su relevo nada más arrancar (queda en cola
+# por 'concurrency' y entra en cuanto la actual acaba, bien o mal), y las tandas terminan
+# siempre a las hh:30, lejos de la publicación del Excel. El cron es un respaldo extra.
+# Para PARARLO: Actions → Captura de Precios → "..." → Disable workflow.
+
+on:
+  schedule:
+    - cron: '*/30 * * * *'   # respaldo: rearranca la cadena si se ha cortado
+  workflow_dispatch:         # arranque manual y auto-relanzamiento
+
+# Nunca dos capturas a la vez: si ya hay una en marcha, la nueva espera su turno
+concurrency:
+  group: captura-precios
+  cancel-in-progress: false
+
+jobs:
+  capture:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350          # GitHub corta a los 360
+    permissions:
+      contents: write
+      actions: write              # para poder relanzarse a sí mismo
+      issues: write               # para abrir/cerrar la incidencia de alarma
+
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2 (fijado por SHA)
+
+      # Relevo programado YA: queda en cola y arranca en cuanto esta tanda termine, aunque
+      # termine por un fallo. Así la cadena nunca depende de que esta llegue al final.
+      - name: Programar el relevo
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run capture_prices.yml --ref main --repo ${{ github.repository }}
+
+      # Archivo permanente de cambios de precio: repositorio PRIVADO aparte. El token
+      # (secreto ARCHIVO_TOKEN) solo tiene permiso de contenido sobre ese repositorio.
+      # Si falla (token caducado…) la captura normal sigue funcionando igual.
+      - name: Descargar archivo histórico (repo privado)
+        continue-on-error: true
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2 (fijado por SHA)
+        with:
+          repository: ${{ github.repository_owner }}/ballenoil-archivo-precios
+          token: ${{ secrets.ARCHIVO_TOKEN }}
+          path: archivo
+
+      # Lector del Excel del Geoportal
+      - name: Instalar lector de Excel
+        run: python3 -m pip install --quiet --break-system-packages xlrd==2.0.1 || python3 -m pip install --quiet xlrd==2.0.1
+
+      # El Ministerio publica el Excel 1 vez por hora, en punto (medido 2026-12-14: hh:00:04 y
+      # hh:00:07). Tras procesar uno se DUERME hasta hh:00:10; entonces se pregunta al servidor
+      # su "Last-Modified" (consulta mínima, sin bajar los 7,5 MB) cada 15 s hasta que cambia
+      # (si se retrasa más de 10 min, cada 60 s) y SOLO entonces se descarga y procesa.
+      # Resultado: cada Excel entra ~15-30 s después de publicarse, ~5 consultas por hora.
+      - name: Capturar precios (cada Excel nuevo, ~5h35m)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # ── Alarmas: incidencia (issue) en GitHub → email al dueño del repo ──────────
+          # Se abre si llevamos >2 h sin procesar un Excel nuevo (Ministerio sin publicar,
+          # dirección cambiada, formato del Excel cambiado, subida fallando…) y se cierra
+          # sola en cuanto vuelve a funcionar. Nunca abre dos iguales.
+          T_SIN_DATOS="⚠️ Captura de precios: más de 2 h sin datos nuevos"
+          T_REFERENCIA="⚠️ Captura de precios: tabla de estaciones desactualizada"
+          abrir_alarma() {   # $1 título, $2 texto
+            if [ -z "$(gh issue list --state open --search "in:title \"$1\"" --json number -q '.[0].number' 2>/dev/null)" ]; then
+              gh issue create --title "$1" --body "$2" >/dev/null && echo "::warning::Alarma abierta: $1" || echo "No se pudo abrir la alarma"
+            fi
+          }
+          cerrar_alarma() {  # $1 título
+            for n in $(gh issue list --state open --search "in:title \"$1\"" --json number -q '.[].number' 2>/dev/null); do
+              gh issue close "$n" --comment "✅ Resuelto solo: la captura vuelve a funcionar ($(date -u +'%Y-%m-%d %H:%M UTC'))." >/dev/null || true
+            done
+          }
+          ULTIMO_OK=$(date +%s)
+          ALARMA=0
+
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "github-actions[bot]@users.noreply.github.com"
+          URL="https://geoportalgasolineras.es/geoportal/resources/files/preciosEESS_es.xls"
+          # Fin de la tanda: lo más tarde posible dentro del límite de 6 h, pero siempre a
+          # las hh:30 (el relevo nunca coincide con la publicación del Excel en punto)
+          FIN=$(( $(date +%s) + 335*60 ))
+          FIN=$(( FIN - (FIN - 1800) % 3600 ))
+          echo "Esta tanda termina a las $(date -u -d @$FIN +'%H:%M UTC'); el relevo ya está en cola"
+          ULTIMO=""
+          while [ "$(date +%s)" -lt "$FIN" ]; do
+            ACTUAL=$(curl -sI --max-time 30 "$URL" | grep -i '^last-modified:' | tr -d '\r' || true)
+            if [ -n "$ULTIMO" ] && [ "$ACTUAL" = "$ULTIMO" ]; then
+              # Mismo Excel: aún no ha salido el nuevo. Cerca de la hora en punto se pregunta
+              # cada 15 s; si se retrasa más de 10 min, cada 60 s
+              if [ $(( $(date +%s) % 3600 )) -lt 600 ]; then sleep 15; else sleep 60; fi
+              continue
+            fi
+            if [ -z "$ACTUAL" ]; then
+              # El servidor no responde o no da la fecha: se procesa igualmente, pero como
+              # mucho cada 10 min para no machacarlo
+              echo "Sin Last-Modified ($(date -u +'%H:%M UTC')), se procesa y se espera 10 min"
+            else
+              [ -n "$ULTIMO" ] && sleep 10             # margen por si aún se está escribiendo
+              echo "===== Excel nuevo ($ACTUAL) — $(date -u +'%Y-%m-%d %H:%M:%S UTC') ====="
+            fi
+            # Un fallo en una vuelta no para el bucle: se reintenta en la siguiente.
+            # 'timeout' (2026-12-14): una descarga atascada (el servidor manda los datos a
+            # cuentagotas) colgó una tanda 3 h sin dar error; así se corta a los 5 min y reintenta.
+            if timeout 300 python3 .github/scripts/capture_prices.py; then
+              ULTIMO="$ACTUAL"
+              PROCESADO=1
+            else
+              echo "Fallo procesando, se reintenta en 1 min"
+              PROCESADO=0
+            fi
+
+            # Repositorio público (lo que lee la herramienta)
+            git add data/historico_precios.json data/estaciones_snapshot.json data/estaciones_eventos.json
+            if ! git diff --staged --quiet; then
+              git commit --quiet -m "snapshot: $(date -u +'%Y-%m-%d %H:%M UTC')"
+              timeout 120 git pull --rebase --quiet || true
+              timeout 120 git push --quiet || { echo "No se pudo subir al repo público en esta vuelta"; PROCESADO=0; }
+            fi
+
+            # Alarmas
+            # Solo cuenta como "funciona" si el Excel procesado es RECIENTE (publicado hace <2 h):
+            # al arrancar cada tanda se procesa el Excel que haya, aunque sea viejo, y eso no
+            # debe cerrar una alarma de "el Ministerio no publica".
+            LM_EPOCH=$(date -d "${ACTUAL#*: }" +%s 2>/dev/null || echo 0)
+            if [ "$PROCESADO" = 1 ] && [ $(( $(date +%s) - LM_EPOCH )) -lt 7200 ]; then
+              ULTIMO_OK=$(date +%s)
+              cerrar_alarma "$T_SIN_DATOS"; ALARMA=0
+            fi
+            if [ -f aviso_referencia.txt ]; then
+              abrir_alarma "$T_REFERENCIA" "$(cat aviso_referencia.txt). Hay que regenerar data/estaciones_referencia.json desde un equipo con acceso a la API: python .github/scripts/capture_prices.py --solo-referencia"
+            fi
+
+            # Repositorio privado (archivo permanente)
+            if [ -d archivo/eventos ]; then
+              ( cd archivo
+                git add eventos
+                if ! git diff --staged --quiet; then
+                  git commit --quiet -m "cambios: $(date -u +'%Y-%m-%d %H:%M UTC')"
+                  timeout 120 git pull --rebase --quiet || true
+                  timeout 120 git push --quiet || echo "No se pudo subir al archivo privado en esta vuelta"
+                fi )
+            fi
+
+            # Espera hasta la siguiente vuelta, sin pasarse del final de la tanda (para que
+            # siempre dé tiempo a relanzarse antes del límite de 6 h de GitHub)
+            if [ -z "$ACTUAL" ]; then
+              ESPERA=600                                           # servidor sin fecha
+            elif [ "$ULTIMO" = "$ACTUAL" ]; then
+              ESPERA=$(( 3600 - $(date +%s) % 3600 + 10 ))         # procesado: hasta hh:00:10
+            else
+              ESPERA=60                                            # falló: reintento en 1 min
+            fi
+            # ¿Más de 2 h sin un Excel nuevo procesado y subido? → alarma
+            if [ "$ALARMA" = 0 ] && [ $(( $(date +%s) - ULTIMO_OK )) -gt 7200 ]; then
+              abrir_alarma "$T_SIN_DATOS" "Desde $(date -u -d @$ULTIMO_OK +'%Y-%m-%d %H:%M UTC') no se ha procesado ningún Excel nuevo del Geoportal. Último Last-Modified visto: ${ACTUAL:-ninguno (el servidor no responde)}. Posibles causas: el Ministerio no publica, ha cambiado la dirección del fichero o su formato, o falla la subida a GitHub. Revisar el último run en Actions. Esta incidencia se cierra sola cuando vuelva a funcionar."
+              ALARMA=1
+            fi
+            RESTA=$(( FIN - $(date +%s) ))
+            if [ "$RESTA" -lt "$ESPERA" ]; then ESPERA=$RESTA; fi
+            if [ "$ESPERA" -gt 0 ]; then sleep "$ESPERA"; fi
+          done
