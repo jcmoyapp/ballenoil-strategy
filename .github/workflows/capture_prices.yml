@@ -1,19 +1,42 @@
 name: Captura de Precios
 
+# 2026-12-14: GitHub solo lanzaba el cron 1-3 veces al día (los crons son "cuando pueda"),
+# así que se perdían cambios intermedios. Ahora cada ejecución se queda ~5h35m vigilando el
+# Excel del Geoportal (lo procesa en cuanto se publica uno nuevo, 1 vez por hora) y al acabar se
+# relanza a sí misma. Cada tanda deja PROGRAMADO su relevo nada más arrancar (queda en cola
+# por 'concurrency' y entra en cuanto la actual acaba, bien o mal), y las tandas terminan
+# siempre a las hh:30, lejos de la publicación del Excel. El cron es un respaldo extra.
+# Para PARARLO: Actions → Captura de Precios → "..." → Disable workflow.
+
 on:
   schedule:
-    - cron: '*/5 * * * *'   # cada 5 minutos
-  workflow_dispatch:  # permite lanzarlo manualmente desde GitHub
+    - cron: '*/30 * * * *'   # respaldo: rearranca la cadena si se ha cortado
+  workflow_dispatch:         # arranque manual y auto-relanzamiento
+
+# Nunca dos capturas a la vez: si ya hay una en marcha, la nueva espera su turno
+concurrency:
+  group: captura-precios
+  cancel-in-progress: false
 
 jobs:
   capture:
     runs-on: ubuntu-latest
+    timeout-minutes: 350          # GitHub corta a los 360
     permissions:
       contents: write
+      actions: write              # para poder relanzarse a sí mismo
 
     steps:
       - name: Checkout repo
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2 (fijado por SHA)
+
+      # Relevo programado YA: queda en cola y arranca en cuanto esta tanda termine, aunque
+      # termine por un fallo. Así la cadena nunca depende de que esta llegue al final.
+      - name: Programar el relevo
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run capture_prices.yml --ref main --repo ${{ github.repository }}
 
       # Archivo permanente de cambios de precio: repositorio PRIVADO aparte. El token
       # (secreto ARCHIVO_TOKEN) solo tiene permiso de contenido sobre ese repositorio.
@@ -30,24 +53,74 @@ jobs:
       - name: Instalar lector de Excel
         run: python3 -m pip install --quiet --break-system-packages xlrd==2.0.1 || python3 -m pip install --quiet xlrd==2.0.1
 
-      - name: Capturar precios del Ministerio (Excel Geoportal)
-        run: python3 .github/scripts/capture_prices.py
-
-      - name: Guardar cambios
+      # El Ministerio publica el Excel 1 vez por hora, en punto (medido 2026-12-14: hh:00:04 y
+      # hh:00:07). Tras procesar uno se DUERME hasta hh:00:10; entonces se pregunta al servidor
+      # su "Last-Modified" (consulta mínima, sin bajar los 7,5 MB) cada 15 s hasta que cambia
+      # (si se retrasa más de 10 min, cada 60 s) y SOLO entonces se descarga y procesa.
+      # Resultado: cada Excel entra ~15-30 s después de publicarse, ~5 consultas por hora.
+      - name: Capturar precios (cada Excel nuevo, ~5h35m)
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add data/historico_precios.json data/estaciones_snapshot.json data/estaciones_eventos.json
-          git diff --staged --quiet || git commit -m "snapshot: $(date -u +'%Y-%m-%d %H:%M UTC')"
-          git push
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "github-actions[bot]@users.noreply.github.com"
+          URL="https://geoportalgasolineras.es/geoportal/resources/files/preciosEESS_es.xls"
+          # Fin de la tanda: lo más tarde posible dentro del límite de 6 h, pero siempre a
+          # las hh:30 (el relevo nunca coincide con la publicación del Excel en punto)
+          FIN=$(( $(date +%s) + 335*60 ))
+          FIN=$(( FIN - (FIN - 1800) % 3600 ))
+          echo "Esta tanda termina a las $(date -u -d @$FIN +'%H:%M UTC'); el relevo ya está en cola"
+          ULTIMO=""
+          while [ "$(date +%s)" -lt "$FIN" ]; do
+            ACTUAL=$(curl -sI --max-time 30 "$URL" | grep -i '^last-modified:' | tr -d '\r' || true)
+            if [ -n "$ULTIMO" ] && [ "$ACTUAL" = "$ULTIMO" ]; then
+              # Mismo Excel: aún no ha salido el nuevo. Cerca de la hora en punto se pregunta
+              # cada 15 s; si se retrasa más de 10 min, cada 60 s
+              if [ $(( $(date +%s) % 3600 )) -lt 600 ]; then sleep 15; else sleep 60; fi
+              continue
+            fi
+            if [ -z "$ACTUAL" ]; then
+              # El servidor no responde o no da la fecha: se procesa igualmente, pero como
+              # mucho cada 10 min para no machacarlo
+              echo "Sin Last-Modified ($(date -u +'%H:%M UTC')), se procesa y se espera 10 min"
+            else
+              [ -n "$ULTIMO" ] && sleep 10             # margen por si aún se está escribiendo
+              echo "===== Excel nuevo ($ACTUAL) — $(date -u +'%Y-%m-%d %H:%M:%S UTC') ====="
+            fi
+            # Un fallo en una vuelta no para el bucle: se reintenta en la siguiente
+            if python3 .github/scripts/capture_prices.py; then
+              ULTIMO="$ACTUAL"
+            else
+              echo "Fallo procesando, se reintenta en 1 min"
+            fi
 
-      - name: Guardar archivo histórico (repo privado)
-        continue-on-error: true
-        run: |
-          if [ ! -d archivo/eventos ]; then echo "Sin archivo en esta vuelta"; exit 0; fi
-          cd archivo
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add eventos
-          git diff --staged --quiet || git commit -m "cambios: $(date -u +'%Y-%m-%d %H:%M UTC')"
-          git push
+            # Repositorio público (lo que lee la herramienta)
+            git add data/historico_precios.json data/estaciones_snapshot.json data/estaciones_eventos.json
+            if ! git diff --staged --quiet; then
+              git commit --quiet -m "snapshot: $(date -u +'%Y-%m-%d %H:%M UTC')"
+              git pull --rebase --quiet || true
+              git push --quiet || echo "No se pudo subir al repo público en esta vuelta"
+            fi
+
+            # Repositorio privado (archivo permanente)
+            if [ -d archivo/eventos ]; then
+              ( cd archivo
+                git add eventos
+                if ! git diff --staged --quiet; then
+                  git commit --quiet -m "cambios: $(date -u +'%Y-%m-%d %H:%M UTC')"
+                  git pull --rebase --quiet || true
+                  git push --quiet || echo "No se pudo subir al archivo privado en esta vuelta"
+                fi )
+            fi
+
+            # Espera hasta la siguiente vuelta, sin pasarse del final de la tanda (para que
+            # siempre dé tiempo a relanzarse antes del límite de 6 h de GitHub)
+            if [ -z "$ACTUAL" ]; then
+              ESPERA=600                                           # servidor sin fecha
+            elif [ "$ULTIMO" = "$ACTUAL" ]; then
+              ESPERA=$(( 3600 - $(date +%s) % 3600 + 10 ))         # procesado: hasta hh:00:10
+            else
+              ESPERA=60                                            # falló: reintento en 1 min
+            fi
+            RESTA=$(( FIN - $(date +%s) ))
+            if [ "$RESTA" -lt "$ESPERA" ]; then ESPERA=$RESTA; fi
+            if [ "$ESPERA" -gt 0 ]; then sleep "$ESPERA"; fi
+          done
