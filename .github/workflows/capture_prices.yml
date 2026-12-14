@@ -107,8 +107,10 @@ jobs:
               [ -n "$ULTIMO" ] && sleep 10             # margen por si aún se está escribiendo
               echo "===== Excel nuevo ($ACTUAL) — $(date -u +'%Y-%m-%d %H:%M:%S UTC') ====="
             fi
-            # Un fallo en una vuelta no para el bucle: se reintenta en la siguiente
-            if python3 .github/scripts/capture_prices.py; then
+            # Un fallo en una vuelta no para el bucle: se reintenta en la siguiente.
+            # 'timeout' (2026-12-14): una descarga atascada (el servidor manda los datos a
+            # cuentagotas) colgó una tanda 3 h sin dar error; así se corta a los 5 min y reintenta.
+            if timeout 300 python3 .github/scripts/capture_prices.py; then
               ULTIMO="$ACTUAL"
               PROCESADO=1
             else
@@ -120,8 +122,8 @@ jobs:
             git add data/historico_precios.json data/estaciones_snapshot.json data/estaciones_eventos.json
             if ! git diff --staged --quiet; then
               git commit --quiet -m "snapshot: $(date -u +'%Y-%m-%d %H:%M UTC')"
-              git pull --rebase --quiet || true
-              git push --quiet || { echo "No se pudo subir al repo público en esta vuelta"; PROCESADO=0; }
+              timeout 120 git pull --rebase --quiet || true
+              timeout 120 git push --quiet || { echo "No se pudo subir al repo público en esta vuelta"; PROCESADO=0; }
             fi
 
             # Alarmas
@@ -143,8 +145,8 @@ jobs:
                 git add eventos
                 if ! git diff --staged --quiet; then
                   git commit --quiet -m "cambios: $(date -u +'%Y-%m-%d %H:%M UTC')"
-                  git pull --rebase --quiet || true
-                  git push --quiet || echo "No se pudo subir al archivo privado en esta vuelta"
+                  timeout 120 git pull --rebase --quiet || true
+                  timeout 120 git push --quiet || echo "No se pudo subir al archivo privado en esta vuelta"
                 fi )
             fi
 
