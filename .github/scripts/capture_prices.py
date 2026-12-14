@@ -84,6 +84,8 @@ def fetch_ministry():
 # rótulo = 11.543/11.543 emparejadas, 0 IDEESS repetidos.
 GEOPORTAL_XLS_URL = 'https://geoportalgasolineras.es/geoportal/resources/files/preciosEESS_es.xls'
 STATION_REF_PATH  = 'data/estaciones_referencia.json'
+AVISO_REFERENCIA_PATH = 'aviso_referencia.txt'   # no se sube al repo: solo lo lee el workflow
+AVISO_SIN_EMPAREJAR   = 50
 
 
 def _norm(s):
@@ -139,6 +141,13 @@ def _match_ideess(rows_xls):
         else:
             sin_match += 1
     print(f'  IDEESS recuperado: {len(rows_xls) - sin_match}/{len(rows_xls)} (sin emparejar: {sin_match})')
+    # Aviso para el workflow (abre una incidencia en GitHub): muchas filas sin IDEESS = han
+    # abierto/cambiado gasolineras y hay que regenerar la tabla (--solo-referencia).
+    if sin_match > AVISO_SIN_EMPAREJAR:
+        with open(AVISO_REFERENCIA_PATH, 'w', encoding='utf-8') as f:
+            f.write(f'{sin_match} gasolineras del Excel sin IDEESS (de {len(rows_xls)})')
+    elif os.path.exists(AVISO_REFERENCIA_PATH):
+        os.remove(AVISO_REFERENCIA_PATH)
 
 
 def fetch_geoportal():
