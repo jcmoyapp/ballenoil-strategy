@@ -25,6 +25,7 @@ jobs:
     permissions:
       contents: write
       actions: write              # para poder relanzarse a sí mismo
+      issues: write               # para abrir/cerrar la incidencia de alarma
 
     steps:
       - name: Checkout repo
@@ -59,7 +60,28 @@ jobs:
       # (si se retrasa más de 10 min, cada 60 s) y SOLO entonces se descarga y procesa.
       # Resultado: cada Excel entra ~15-30 s después de publicarse, ~5 consultas por hora.
       - name: Capturar precios (cada Excel nuevo, ~5h35m)
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
+          # ── Alarmas: incidencia (issue) en GitHub → email al dueño del repo ──────────
+          # Se abre si llevamos >2 h sin procesar un Excel nuevo (Ministerio sin publicar,
+          # dirección cambiada, formato del Excel cambiado, subida fallando…) y se cierra
+          # sola en cuanto vuelve a funcionar. Nunca abre dos iguales.
+          T_SIN_DATOS="⚠️ Captura de precios: más de 2 h sin datos nuevos"
+          T_REFERENCIA="⚠️ Captura de precios: tabla de estaciones desactualizada"
+          abrir_alarma() {   # $1 título, $2 texto
+            if [ -z "$(gh issue list --state open --search "in:title \"$1\"" --json number -q '.[0].number' 2>/dev/null)" ]; then
+              gh issue create --title "$1" --body "$2" >/dev/null && echo "::warning::Alarma abierta: $1" || echo "No se pudo abrir la alarma"
+            fi
+          }
+          cerrar_alarma() {  # $1 título
+            for n in $(gh issue list --state open --search "in:title \"$1\"" --json number -q '.[].number' 2>/dev/null); do
+              gh issue close "$n" --comment "✅ Resuelto solo: la captura vuelve a funcionar ($(date -u +'%Y-%m-%d %H:%M UTC'))." >/dev/null || true
+            done
+          }
+          ULTIMO_OK=$(date +%s)
+          ALARMA=0
+
           git config --global user.name "github-actions[bot]"
           git config --global user.email "github-actions[bot]@users.noreply.github.com"
           URL="https://geoportalgasolineras.es/geoportal/resources/files/preciosEESS_es.xls"
@@ -88,8 +110,10 @@ jobs:
             # Un fallo en una vuelta no para el bucle: se reintenta en la siguiente
             if python3 .github/scripts/capture_prices.py; then
               ULTIMO="$ACTUAL"
+              PROCESADO=1
             else
               echo "Fallo procesando, se reintenta en 1 min"
+              PROCESADO=0
             fi
 
             # Repositorio público (lo que lee la herramienta)
@@ -97,7 +121,20 @@ jobs:
             if ! git diff --staged --quiet; then
               git commit --quiet -m "snapshot: $(date -u +'%Y-%m-%d %H:%M UTC')"
               git pull --rebase --quiet || true
-              git push --quiet || echo "No se pudo subir al repo público en esta vuelta"
+              git push --quiet || { echo "No se pudo subir al repo público en esta vuelta"; PROCESADO=0; }
+            fi
+
+            # Alarmas
+            # Solo cuenta como "funciona" si el Excel procesado es RECIENTE (publicado hace <2 h):
+            # al arrancar cada tanda se procesa el Excel que haya, aunque sea viejo, y eso no
+            # debe cerrar una alarma de "el Ministerio no publica".
+            LM_EPOCH=$(date -d "${ACTUAL#*: }" +%s 2>/dev/null || echo 0)
+            if [ "$PROCESADO" = 1 ] && [ $(( $(date +%s) - LM_EPOCH )) -lt 7200 ]; then
+              ULTIMO_OK=$(date +%s)
+              cerrar_alarma "$T_SIN_DATOS"; ALARMA=0
+            fi
+            if [ -f aviso_referencia.txt ]; then
+              abrir_alarma "$T_REFERENCIA" "$(cat aviso_referencia.txt). Hay que regenerar data/estaciones_referencia.json desde un equipo con acceso a la API: python .github/scripts/capture_prices.py --solo-referencia"
             fi
 
             # Repositorio privado (archivo permanente)
@@ -119,6 +156,11 @@ jobs:
               ESPERA=$(( 3600 - $(date +%s) % 3600 + 10 ))         # procesado: hasta hh:00:10
             else
               ESPERA=60                                            # falló: reintento en 1 min
+            fi
+            # ¿Más de 2 h sin un Excel nuevo procesado y subido? → alarma
+            if [ "$ALARMA" = 0 ] && [ $(( $(date +%s) - ULTIMO_OK )) -gt 7200 ]; then
+              abrir_alarma "$T_SIN_DATOS" "Desde $(date -u -d @$ULTIMO_OK +'%Y-%m-%d %H:%M UTC') no se ha procesado ningún Excel nuevo del Geoportal. Último Last-Modified visto: ${ACTUAL:-ninguno (el servidor no responde)}. Posibles causas: el Ministerio no publica, ha cambiado la dirección del fichero o su formato, o falla la subida a GitHub. Revisar el último run en Actions. Esta incidencia se cierra sola cuando vuelva a funcionar."
+              ALARMA=1
             fi
             RESTA=$(( FIN - $(date +%s) ))
             if [ "$RESTA" -lt "$ESPERA" ]; then ESPERA=$RESTA; fi
