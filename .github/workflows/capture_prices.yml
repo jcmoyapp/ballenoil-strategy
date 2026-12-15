@@ -28,8 +28,14 @@ jobs:
       issues: write               # para abrir/cerrar la incidencia de alarma
 
     steps:
+      # ref: main = la ÚLTIMA versión al ARRANCAR, no la del momento en que se puso en cola.
+      # BUG 2026-12-15: el relevo se crea horas antes de arrancar y, sin esto, partía de los datos
+      # de entonces; sus subidas chocaban con las de la tanda anterior y fallaban TODAS → tandas
+      # alternas sin subir nada (14/12 20:30-01:30 y 15/12 06:30-11:30 UTC).
       - name: Checkout repo
         uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683  # v4.2.2 (fijado por SHA)
+        with:
+          ref: main
 
       # Relevo programado YA: queda en cola y arranca en cuanto esta tanda termine, aunque
       # termine por un fallo. Así la cadena nunca depende de que esta llegue al final.
@@ -113,17 +119,34 @@ jobs:
             if timeout 300 python3 .github/scripts/capture_prices.py; then
               ULTIMO="$ACTUAL"
               PROCESADO=1
+              FALLOS=0
             else
-              echo "Fallo procesando, se reintenta en 1 min"
+              FALLOS=$(( ${FALLOS:-0} + 1 ))
               PROCESADO=0
+              # 2026-12-15: una tanda entera (20:30-01:30 UTC) no pudo procesar ningún Excel
+              # (veía el nuevo pero fallaba siempre) y la siguiente, en otra máquina, funcionó
+              # a la primera → el problema era de esa máquina/red. Tras 3 fallos seguidos se
+              # cierra la tanda: el relevo ya está en cola y arranca al momento en otra máquina.
+              if [ "$FALLOS" -ge 3 ]; then
+                echo "::warning::3 fallos seguidos procesando el Excel: se cierra esta tanda para que el relevo arranque en otra máquina"
+                break
+              fi
+              echo "Fallo procesando ($FALLOS seguidos), se reintenta en 1 min"
             fi
 
             # Repositorio público (lo que lee la herramienta)
             git add data/historico_precios.json data/estaciones_snapshot.json data/estaciones_eventos.json
             if ! git diff --staged --quiet; then
               git commit --quiet -m "snapshot: $(date -u +'%Y-%m-%d %H:%M UTC')"
-              timeout 120 git pull --rebase --quiet || true
-              timeout 120 git push --quiet || { echo "No se pudo subir al repo público en esta vuelta"; PROCESADO=0; }
+              if ! timeout 120 git pull --rebase --quiet; then git rebase --abort 2>/dev/null || true; fi
+              if ! timeout 120 git push --quiet; then
+                # No se pudo subir (p. ej. el repo avanzó por otro lado): se descarta esta vuelta,
+                # se coge la última versión y se reprocesa el mismo Excel encima en 1 min.
+                echo "::warning::No se pudo subir al repo público; se reprocesa sobre la última versión"
+                timeout 120 git fetch --quiet origin main && git reset --quiet --hard origin/main
+                ULTIMO=""
+                PROCESADO=0
+              fi
             fi
 
             # Alarmas
