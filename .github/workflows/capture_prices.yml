@@ -127,11 +127,15 @@ jobs:
               # (veía el nuevo pero fallaba siempre) y la siguiente, en otra máquina, funcionó
               # a la primera → el problema era de esa máquina/red. Tras 3 fallos seguidos se
               # cierra la tanda: el relevo ya está en cola y arranca al momento en otra máquina.
-              if [ "$FALLOS" -ge 3 ]; then
-                echo "::warning::3 fallos seguidos procesando el Excel: se cierra esta tanda para que el relevo arranque en otra máquina"
+              # 2026-12-18: cortar a los 3 fallos creaba, cuando el Geoportal falla para TODAS
+              # las máquinas (17/12 desde 10:30 UTC), una rueda de tandas de 5 min (100 en 10 h)
+              # sin arreglar nada. Ahora: esperas crecientes (1, 3, 5, 10 min…) y se corta solo
+              # tras 6 fallos seguidos (~30 min), por si de verdad es esta máquina.
+              if [ "$FALLOS" -ge 6 ]; then
+                echo "::warning::6 fallos seguidos procesando el Excel: se cierra esta tanda para que el relevo arranque en otra máquina"
                 break
               fi
-              echo "Fallo procesando ($FALLOS seguidos), se reintenta en 1 min"
+              echo "Fallo procesando ($FALLOS seguidos), se reintenta en $(( FALLOS<2 ? 1 : (FALLOS<3 ? 3 : (FALLOS<4 ? 5 : 10)) )) min"
             fi
 
             # Repositorio público (lo que lee la herramienta)
@@ -179,8 +183,11 @@ jobs:
               ESPERA=600                                           # servidor sin fecha
             elif [ "$ULTIMO" = "$ACTUAL" ]; then
               ESPERA=$(( 3600 - $(date +%s) % 3600 + 10 ))         # procesado: hasta hh:00:10
+            elif [ "$PROCESADO" = 0 ] && [ "${FALLOS:-0}" -gt 0 ]; then
+              F=${FALLOS:-1}                                       # falló: 1, 3, 5, 10 min…
+              ESPERA=$(( F<2 ? 60 : (F<3 ? 180 : (F<4 ? 300 : 600)) ))
             else
-              ESPERA=60                                            # falló: reintento en 1 min
+              ESPERA=60                                            # subida rechazada: reprocesar en 1 min
             fi
             # ¿Más de 2 h sin un Excel nuevo procesado y subido? → alarma
             if [ "$ALARMA" = 0 ] && [ $(( $(date +%s) - ULTIMO_OK )) -gt 7200 ]; then
