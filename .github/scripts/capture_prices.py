@@ -155,8 +155,24 @@ def fetch_geoportal():
     ({'ListaEESSPrecio': [...]} con las mismas claves), para que el resto no cambie."""
     import xlrd  # solo hace falta en este camino (se instala en el workflow)
     req = urllib.request.Request(GEOPORTAL_XLS_URL, headers={'User-Agent': 'Mozilla/5.0 ballenoil-strategy/1.0'})
-    with urllib.request.urlopen(req, timeout=120) as resp:
-        contenido = resp.read()
+    # 2026-12-17/18: desde las máquinas de GitHub la descarga empezó a fallar a ratos (desde aquí
+    # va bien en 2-3 s). Se reintenta dentro del mismo proceso antes de dar la vuelta por fallida,
+    # y cada fallo queda como aviso visible en Actions (::warning::), con su motivo exacto.
+    contenido, ultimo_error = None, None
+    for intento, pausa in enumerate((0, 20, 45), 1):
+        if pausa:
+            time.sleep(pausa)
+        try:
+            with urllib.request.urlopen(req, timeout=60) as resp:   # 3×60 + pausas < 'timeout 300' del workflow
+                contenido = resp.read()
+            if contenido[:4] != b'\xd0\xcf\x11\xe0':   # firma de un .xls de verdad
+                raise RuntimeError(f'no es un Excel: {len(contenido)} bytes, empieza por {contenido[:60]!r}')
+            break
+        except Exception as e:  # noqa: BLE001
+            ultimo_error, contenido = e, None
+            print(f'::warning::Geoportal, intento {intento}/3: {type(e).__name__}: {str(e)[:250]}')
+    if contenido is None:
+        raise RuntimeError(f'descarga fallida tras 3 intentos: {type(ultimo_error).__name__}: {ultimo_error}')
     sh = xlrd.open_workbook(file_contents=contenido).sheet_by_index(0)
     # La cabecera no está en la fila 0 (antes hay "Fecha:", "Descripción:", "Siglas:")
     fila_cab = next(r for r in range(min(15, sh.nrows)) if str(sh.cell_value(r, 0)).strip() == 'Provincia')
@@ -351,6 +367,7 @@ def main():
         data = fetch_geoportal()
     except Exception as e:
         print(f'ERROR al descargar el Excel del Geoportal: {e}', file=sys.stderr)
+        print(f'::warning::Excel del Geoportal no procesado: {type(e).__name__}: {str(e)[:300]}')
         sys.exit(1)
 
     lista = data.get('ListaEESSPrecio', [])
@@ -413,4 +430,10 @@ if __name__ == '__main__':
         save_station_ref(fetch_ministry()['ListaEESSPrecio'])
         print(f'✓ {STATION_REF_PATH} generado')
     else:
-        main()
+        try:
+            main()
+        except SystemExit:
+            raise
+        except Exception as e:  # cualquier otro fallo (formato del Excel, emparejado…): visible en Actions
+            print(f'::warning::Fallo procesando el Excel: {type(e).__name__}: {str(e)[:300]}')
+            raise
