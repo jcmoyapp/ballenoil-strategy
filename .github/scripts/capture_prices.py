@@ -36,10 +36,34 @@ BRANDS = {
     'shell':         {'brands': ['SHELL'],                    'exact': True },
     'shell_express': {'brands': ['SHELL EXPRESS'],            'exact': True },
     'moeve':         {'brands': ['MOEVE', 'CEPSA'],           'exact': False},
+    'galp_go':       {'brands': ['GALP & GO'],                'exact': True },
+    # 2026-12-21 ("en el BPP las blancas hace mucho que no me aparecen variaciones"): nunca se
+    # guardaba su media → la app no tenía "ayer" con el que comparar. Blanca = rótulo SIN logo de
+    # marca conocida, mismo criterio que _findLogoEntry() de index.html (lista LOGO_KEYS de abajo).
+    'blancas':       {'blancas': True},
 }
+
+# Copia de las claves de LOGOS de index.html (si se añade un logo allí, añadirlo aquí también:
+# si no, esa marca contaría como "blanca" en el histórico y no en la app).
+LOGO_KEYS = sorted([
+    'CARROIL', 'PEMEX', 'LECLERC', 'ANDAMUR', 'SHELL EXPRESS', 'OCEANO', 'SHELL', 'DISA-COLIBRI', 'DISA',
+    'BALLENOIL', 'GASEXPRESS', 'G500 NETWORK', 'AGIP', 'EXXON MOBIL', 'GALP', 'INTERNATIONAL DIESEL SERVICE',
+    'EROSKI', 'AZORIA', 'WINDSTAR', 'EASYGAS', 'TOTAL ACCESS', 'PETROPRIX', 'REPSOL', 'ORSAN', 'ERG PETROLI',
+    'FULLOK', 'ENI', 'GULF', 'ARCO', 'VALCARCE', 'PLENOIL', 'PLENERGY', 'AVIA', 'BLANCA', 'CARREFOUR', 'Q8',
+    'TAMOIL', 'SUNOCO', 'ALCAMPO', 'COMBORSA', 'MOEVE', 'CEPSA', 'CAMPSA', 'COSTCO', 'GAXO', 'BP', 'BON AREA',
+], key=len, reverse=True)
+
+
+def es_blanca(rotulo):
+    r = (rotulo or '').strip().upper()
+    if not r:
+        return True
+    return not any(r == k or k in r for k in LOGO_KEYS)
 
 
 def match_brand(cfg, rotulo):
+    if cfg.get('blancas'):
+        return es_blanca(rotulo)
     r = rotulo.strip().upper()
     if cfg['exact']:
         return any(b == r for b in cfg['brands'])
@@ -103,6 +127,11 @@ def save_station_ref(lista):
     """Guarda IDEESS + datos de localización de todas las estaciones (desde la API)."""
     rows = [[s.get('IDEESS'), s.get('Latitud'), s.get('Longitud (WGS84)'), s.get('C.P.'),
              s.get('Dirección'), s.get('Margen'), s.get('Rótulo')] for s in lista if s.get('IDEESS')]
+    # 2026-12-18: la API respondió "OK" con la lista VACÍA y esto dejó la tabla en blanco (sin
+    # IDEESS el cron no puede detectar cambios por estación). Nunca se guarda una tabla incompleta.
+    if len(rows) < 5000:
+        raise RuntimeError(f'la API del Ministerio solo ha devuelto {len(rows)} estaciones: '
+                           'NO se toca la tabla de referencia (prueba más tarde)')
     os.makedirs('data', exist_ok=True)
     with open(STATION_REF_PATH, 'w', encoding='utf-8') as f:
         json.dump({'v': 1, 'campos': ['IDEESS', 'Latitud', 'Longitud', 'CP', 'Direccion', 'Margen', 'Rotulo'],
@@ -192,6 +221,98 @@ def fetch_geoportal():
              for r in range(fila_cab + 1, sh.nrows)]
     lista = [s for s in lista if s['Latitud']]
     _match_ideess(lista)
+    return {'ListaEESSPrecio': lista}
+
+
+# SERVICIO INTERNO DEL GEOPORTAL (2026-12-19, petición del usuario: "vamos a poner varias opciones,
+# siempre con el fin de tener los últimos precios"). Desde el 18-dic 10:00 la API y el Excel
+# publican vacío/a medias, pero la web del propio Geoportal sigue mostrando precios del día: usa
+# este servicio (rest/busquedaEstaciones). Una petición por carburante devuelve TODA España
+# (~11.300 estaciones, ~13 MB, ~4 s) con IDEESS, coordenadas y la hora del último precio.
+# No es una API documentada: si un día cambia, se sigue con el Excel y las copias.
+GEOPORTAL_REST_URL = 'https://geoportalgasolineras.es/geoportal/rest/busquedaEstaciones'
+GEOPORTAL_REST_PRODUCTOS = {   # id del Geoportal → clave de la API
+    1: 'Precio Gasolina 95 E5', 3: 'Precio Gasolina 98 E5',
+    4: 'Precio Gasoleo A', 5: 'Precio Gasoleo Premium',
+}
+
+
+def _geoportal_rest_producto(id_producto):
+    filtro = {'tipoEstacion': 'EESS', 'idProvincia': None, 'idMunicipio': None, 'idProducto': id_producto,
+              'rotulo': '', 'eessEconomicas': False, 'conPlanesDescuento': False, 'horarioInicial': '',
+              'horarioFinal': '', 'calle': '', 'numero': '', 'codPostal': '', 'tipoVenta': None,
+              'tipoServicio': None, 'idOperador': None, 'nombrePlan': '', 'idTipoDestinatario': None,
+              'x0': '', 'y0': '', 'x1': '', 'y1': ''}
+    req = urllib.request.Request(GEOPORTAL_REST_URL, data=json.dumps(filtro).encode('utf-8'), headers={
+        'Content-Type': 'application/json; charset=UTF-8', 'Accept': 'application/xml, application/json',
+        'User-Agent': 'Mozilla/5.0 ballenoil-strategy/1.0'})
+    ultimo = None
+    for intento, pausa in enumerate((0, 10, 30), 1):
+        if pausa:
+            time.sleep(pausa)
+        try:
+            with urllib.request.urlopen(req, timeout=90) as resp:
+                return resp.read()
+        except Exception as e:  # noqa: BLE001
+            ultimo = e
+            print(f'::warning::Geoportal REST (producto {id_producto}), intento {intento}/3: {type(e).__name__}: {str(e)[:200]}')
+    raise RuntimeError(f'Geoportal REST producto {id_producto}: {type(ultimo).__name__}: {ultimo}')
+
+
+def fetch_geoportal_rest():
+    """Toda España desde el servicio interno del Geoportal, con la MISMA forma que la API."""
+    import xml.etree.ElementTree as ET
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        respuestas = dict(zip(GEOPORTAL_REST_PRODUCTOS, ex.map(_geoportal_rest_producto, GEOPORTAL_REST_PRODUCTOS)))
+
+    def txt(e, tag):
+        v = e.findtext(tag)
+        return (v or '').strip()
+
+    estaciones = {}
+    for id_prod, contenido in respuestas.items():
+        clave = GEOPORTAL_REST_PRODUCTOS[id_prod]
+        for item in ET.fromstring(contenido).iter('estaciones'):
+            est = item.find('estacion')
+            if est is None:
+                continue
+            ide = txt(est, 'id')
+            lat, lng = txt(est, 'coordenadaY_dec'), txt(est, 'coordenadaX_dec')
+            if not ide or not lat or not lng:
+                continue
+            s = estaciones.get(ide)
+            if s is None:
+                cp = txt(est, 'codPostal')
+                s = estaciones[ide] = {
+                    'IDEESS': ide, 'Rótulo': txt(est, 'rotulo'), 'Dirección': txt(est, 'direccion'),
+                    'Margen': txt(est, 'margen'), 'C.P.': cp, 'IDProvincia': cp[:2],
+                    'Provincia': txt(est, 'provincia'), 'Municipio': txt(est, 'municipio'),
+                    'Localidad': txt(est, 'localidad'), 'Horario': txt(est, 'horario'),
+                    'Latitud': lat.replace('.', ','), 'Longitud (WGS84)': lng.replace('.', ','),
+                    'Precio Gasolina 95 E5': '', 'Precio Gasolina 98 E5': '',
+                    'Precio Gasoleo A': '', 'Precio Gasoleo Premium': '', 'Toma de datos': '',
+                }
+            precio = txt(item, 'precio')
+            try:
+                ok = 0.5 < float(precio) < 3.0
+            except ValueError:
+                ok = False
+            if ok:
+                s[clave] = precio.replace('.', ',')
+            # hora del último precio comunicado ('19/12/2026' + '10:44'): la más reciente
+            fecha, hora = txt(est, 'fechaPvp'), txt(est, 'horaPvp')
+            if fecha and hora:
+                toma = f'{fecha} {hora}'
+                try:
+                    if not s['Toma de datos'] or datetime.strptime(toma, '%d/%m/%Y %H:%M') > \
+                            datetime.strptime(s['Toma de datos'], '%d/%m/%Y %H:%M'):
+                        s['Toma de datos'] = toma
+                except ValueError:
+                    pass
+    lista = list(estaciones.values())
+    print(f'  Geoportal REST: {len(lista)} estaciones '
+          f'({sum(1 for s in lista if s["Precio Gasoleo A"])} con Gasóleo A)')
     return {'ListaEESSPrecio': lista}
 
 
@@ -311,7 +432,9 @@ def detect_station_events(lista, ts):
     events = []
     for s in lista:
         rotulo = s.get('Rótulo', '') or ''
-        brand_id = next((bid for bid, cfg in BRANDS.items() if match_brand(cfg, rotulo)), None)
+        # 'blancas' (~3.800 estaciones) solo entra en la MEDIA por marca, no en los eventos por
+        # estación: el fichero de eventos ya pesa ~48 MB y GitHub corta en 100 MB.
+        brand_id = next((bid for bid, cfg in BRANDS.items() if bid != 'blancas' and match_brand(cfg, rotulo)), None)
         if not brand_id:
             continue
         ideess = s.get('IDEESS')
@@ -361,14 +484,27 @@ def main():
     # 2026-12-11: el cron usa SOLO el Excel del Geoportal — la API no responde desde GitHub
     # (probado: timeout siempre) y solo hacía perder 45 s por ejecución. La API se sigue
     # usando únicamente para regenerar la tabla de referencia a mano (--solo-referencia).
-    print('Descargando precios del Ministerio (Excel Geoportal)…')
-    fuente = 'Excel Geoportal'
+    # 2026-12-19: primero el servicio interno del Geoportal (trae IDEESS y precios del día aunque
+    # la API y el Excel publiquen vacío); si falla o viene a medias (<10.000), el Excel como antes.
+    data, fuente = None, ''
+    print('Descargando precios del Ministerio (servicio del Geoportal)…')
     try:
-        data = fetch_geoportal()
-    except Exception as e:
-        print(f'ERROR al descargar el Excel del Geoportal: {e}', file=sys.stderr)
-        print(f'::warning::Excel del Geoportal no procesado: {type(e).__name__}: {str(e)[:300]}')
-        sys.exit(1)
+        d = fetch_geoportal_rest()
+        if len(d['ListaEESSPrecio']) >= 10000:
+            data, fuente = d, 'Geoportal REST'
+        else:
+            print(f"::warning::Geoportal REST a medias: {len(d['ListaEESSPrecio'])} estaciones — se prueba el Excel")
+    except Exception as e:  # noqa: BLE001
+        print(f'::warning::Geoportal REST no disponible: {type(e).__name__}: {str(e)[:300]}')
+    if data is None:
+        print('Descargando precios del Ministerio (Excel Geoportal)…')
+        fuente = 'Excel Geoportal'
+        try:
+            data = fetch_geoportal()
+        except Exception as e:
+            print(f'ERROR al descargar el Excel del Geoportal: {e}', file=sys.stderr)
+            print(f'::warning::Excel del Geoportal no procesado: {type(e).__name__}: {str(e)[:300]}')
+            sys.exit(1)
 
     lista = data.get('ListaEESSPrecio', [])
     if not lista:
@@ -376,8 +512,10 @@ def main():
         sys.exit(1)
 
     print(f'{len(lista)} gasolineras recibidas (fuente: {fuente})')
-    if fuente == 'API':
-        save_station_ref(lista)  # mantiene al día la tabla para emparejar el Excel
+    if fuente in ('API', 'Geoportal REST'):
+        save_station_ref(lista)  # mantiene al día la tabla para emparejar el Excel (trae IDEESS)
+        if os.path.exists(AVISO_REFERENCIA_PATH):
+            os.remove(AVISO_REFERENCIA_PATH)
 
     # Calcular medias por marca
     brands_out = {}
